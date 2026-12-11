@@ -23,10 +23,10 @@ jobs:
           python-version: "3.12"
 
       - name: Instalar dependências
-        run: pip install pyinstaller PySide6 numpy imageio-ffmpeg
+        run: pip install pyinstaller PySide6 numpy imageio-ffmpeg faster-whisper
 
       - name: Compilar com PyInstaller
-        run: python -m PyInstaller --noconfirm --onefile --windowed --name "A_Media_Presenter_TP" --icon logo.ico --add-data "a_media_presenter_tp_logo.png;." A_Media_Presenter_TP.py
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name "A_Media_Presenter_TP" --icon logo.ico --add-data "a_media_presenter_tp_logo.png;." --collect-all faster_whisper --collect-all ctranslate2 A_Media_Presenter_TP.py
 
       - name: Publicar o .exe como artefato
         uses: actions/upload-artifact@v4
