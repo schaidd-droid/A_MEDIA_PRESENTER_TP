@@ -12,6 +12,11 @@ rolando sincronizada.
   busca, tempo atual/total e volume.
 - **Letra**: arquivo `.txt`, arquivo `.pdf` (texto) ou colar o texto na caixa
   e clicar em **Aplicar letra** (uma linha por verso).
+- **Transcrição automática (IA)**: só com o áudio carregado, o botão
+  **🎤 Transcrever letra (IA)** ouve a música e escreve a letra já
+  sincronizada, frase por frase estilo videokê, com o tempo de cada palavra.
+  O botão **🎬 Transcrever e gerar MP4** faz a transcrição e já exporta o
+  vídeo, sem parar para revisar.
 - **Modo Timing (manual)**: toque a música e aperte **Espaço** no começo de
   cada linha; **Backspace** volta uma linha.
 - **Sincronizar por batidas (automático)**: o programa analisa o áudio,
@@ -24,7 +29,9 @@ rolando sincronizada.
   inserir e apagar linhas.
 - **Prévia do TP**: linha atual grande e colorida (branco, verde, amarelo ou
   laranja), anteriores e próximas menores, rolagem suave e barra de
-  progresso. Tamanho da fonte ajustável.
+  progresso. Tamanho da fonte ajustável. Com **Destacar palavras (videokê)**
+  ligado, as palavras da linha atual acendem conforme são cantadas — na
+  prévia, no telão e no MP4.
 - **Telão**: escolha a tela (monitor/projetor) e clique em **▶ ABRIR TELÃO**
   para a saída em tela cheia; **■ FECHAR TELÃO** ou **Esc** no telão fecha.
 - **Exportar MP4**: vídeo 1920×1080 ou 1280×720, 30 fps, com o áudio
@@ -37,7 +44,11 @@ rolando sincronizada.
 1. **Abrir áudio** — escolha o arquivo da música. O programa analisa as
    batidas automaticamente (aparece o BPM detectado).
 2. **Letra** — abra o `.txt`/`.pdf` ou cole o texto e clique em
-   **Aplicar letra**.
+   **Aplicar letra**. *Ou pule esta etapa*: clique em
+   **🎤 Transcrever letra (IA)** e o programa escreve a letra a partir do
+   áudio, já com os tempos de cada frase e palavra (veja a seção
+   *Transcrição automática* abaixo). Nesse caso, confira e corrija a letra
+   na tabela e vá direto ao passo 5.
 3. **Sincronize** de um dos dois jeitos:
    - *Automático*: posicione no começo do canto, clique em
      **Início da letra = posição atual**, escolha a resolução e clique em
@@ -49,6 +60,32 @@ rolando sincronizada.
 5. **Telão**: escolha a tela e clique em **▶ ABRIR TELÃO**.
 6. **Vídeo**: **Exportar MP4…** gera o arquivo para usar onde quiser.
 7. **Salvar projeto…** guarda tudo para continuar depois.
+
+## Transcrição automática (IA)
+
+Com o áudio carregado, **🎤 Transcrever letra (IA)** reconhece o canto e
+preenche a tabela com as frases e os tempos (inclusive palavra por palavra,
+para o destaque estilo videokê). Depois é só pausar, clicar numa linha para
+ouvir o trecho e corrigir texto ou tempo na tabela — editar o texto de uma
+linha apaga os tempos das palavras dela (o destaque volta a ser da linha
+inteira).
+
+- **Modelo**: *Rápido (base)*, *Equilibrado (small)* ou
+  *Melhor p/ canto (medium)*. Quanto maior, melhor o reconhecimento do
+  canto — e mais demorada a transcrição.
+- **Idioma**: *Automático* ou o idioma da música (português, inglês,
+  espanhol, francês, alemão, italiano). Se souber o idioma, escolha: ajuda.
+- **Primeira vez**: o modelo escolhido é baixado para a pasta de dados do
+  programa (precisa de internet só nesse momento) — aproximadamente
+  **150 MB** (base), **500 MB** (small) ou **1,5 GB** (medium). Depois disso
+  a transcrição funciona **offline**, sem internet.
+- **Seja honesto com o resultado**: canto com banda atrás é difícil até para
+  a IA — espere alguns erros de palavra, principalmente em trechos com
+  backing vocal, eco ou mixagem densa. A revisão na tabela continua
+  importante antes do show ou do vídeo final.
+- **🎬 Transcrever e gerar MP4**: transcreve e já exporta o vídeo
+  (`<nome do áudio>_TP.mp4`, ao lado do arquivo de áudio) com as opções
+  atuais de resolução/fonte/cor, sem parar para revisar.
 
 ## Atalhos de teclado
 
@@ -71,9 +108,10 @@ pip install -r requirements.txt
 python A_Media_Presenter_TP.py
 ```
 
-Dependências: `PySide6`, `numpy` e `imageio-ffmpeg` (este último só para
-exportar MP4; se não estiver presente, o programa procura um `ffmpeg`
-instalado no sistema).
+Dependências: `PySide6`, `numpy`, `imageio-ffmpeg` (só para exportar MP4;
+se não estiver presente, o programa procura um `ffmpeg` instalado no
+sistema) e `faster-whisper` (transcrição automática; o modelo de IA é
+baixado na primeira utilização).
 
 ## Builds para Mac e Windows (GitHub Actions)
 
@@ -94,13 +132,17 @@ workflow**). Baixe os artefatos na seção **Artifacts** da execução:
 Na pasta do programa, com o PyInstaller instalado (`pip install pyinstaller`):
 
 ```
-python -m PyInstaller --noconfirm --onefile --windowed --name "A_Media_Presenter_TP" --icon logo.ico --add-data "a_media_presenter_tp_logo.png;." A_Media_Presenter_TP.py
+python -m PyInstaller --noconfirm --onefile --windowed --name "A_Media_Presenter_TP" --icon logo.ico --add-data "a_media_presenter_tp_logo.png;." --collect-all faster_whisper --collect-all ctranslate2 A_Media_Presenter_TP.py
 ```
 
 O executável sai em `dist\A_Media_Presenter_TP.exe`, já com o ícone e o logo.
 
 ## Versão
 
+- **v1.1.0** — transcrição automática da letra a partir do áudio
+  (faster-whisper, com tempos palavra por palavra), destaque de palavras
+  estilo videokê na prévia, no telão e no MP4, botão
+  **🎬 Transcrever e gerar MP4** e escolha de modelo/idioma da IA.
 - **v1.0.0** — primeira versão: áudio + letra (TXT/PDF/colado), Modo Timing
   manual, sincronização automática por batidas, prévia do TP, telão em tela
   cheia, exportação MP4 e projeto em JSON.

@@ -6,13 +6,15 @@ A Media Presenter TP — Teleprompter
 Programa irmão do "A Media Presenter — Cronômetro & Relógio".
 
 Carrega o áudio de uma música e a letra, sincroniza a rolagem da letra
-com a música (modo Timing manual ou sincronização automática por
-batidas), mostra o teleprompter numa prévia, manda para o telão em
-tela cheia e exporta um vídeo MP4 com a letra rolando.
+com a música (transcrição automática da letra com IA, modo Timing
+manual ou sincronização automática por batidas), mostra o
+teleprompter numa prévia, manda para o telão em tela cheia e exporta
+um vídeo MP4 com a letra rolando.
 
-Dependências: PySide6, numpy e imageio-ffmpeg (este último só para
+Dependências: PySide6, numpy, imageio-ffmpeg (este último só para
 exportar MP4; se não estiver presente, o programa procura um ffmpeg
-instalado no sistema).
+instalado no sistema) e faster-whisper (transcrição automática; o
+modelo de IA é baixado na primeira utilização).
 """
 
 import json
@@ -25,7 +27,7 @@ import traceback
 from pathlib import Path
 
 APP_NAME = "A Media Presenter TP"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 WINDOW_TITLE = "A Media Presenter TP — Teleprompter"
 LOGO_FILE = "a_media_presenter_tp_logo.png"
 
@@ -140,19 +142,41 @@ def parse_time(text: str) -> float | None:
 # ---------------------------------------------------------------------------
 
 class LyricLine:
-    __slots__ = ("text", "time")
+    # words: lista de (início, fim, palavra) da transcrição, ou None
+    __slots__ = ("text", "time", "words")
 
-    def __init__(self, text: str, time: float | None = None):
+    def __init__(self, text: str, time: float | None = None, words=None):
         self.text = text
         self.time = time
+        self.words = words
+
+    def set_time(self, new_time: float | None) -> None:
+        """Define o tempo da linha deslocando junto os tempos das palavras."""
+        if new_time is not None and self.time is not None and self.words:
+            delta = float(new_time) - float(self.time)
+            if delta:
+                self.words = [(max(0.0, s + delta), max(0.0, e + delta), w)
+                              for (s, e, w) in self.words]
+        self.time = new_time
 
     def to_dict(self) -> dict:
-        return {"text": self.text, "time": self.time}
+        data = {"text": self.text, "time": self.time}
+        if self.words:
+            data["words"] = [[s, e, w] for (s, e, w) in self.words]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "LyricLine":
         t = data.get("time")
-        return cls(str(data.get("text", "")), float(t) if t is not None else None)
+        words = None
+        raw_words = data.get("words")
+        if raw_words:
+            try:
+                words = [(float(s), float(e), str(w)) for s, e, w in raw_words]
+            except Exception:
+                words = None
+        return cls(str(data.get("text", "")),
+                   float(t) if t is not None else None, words)
 
 
 class TPModel:
@@ -170,10 +194,13 @@ class TPModel:
     def times(self) -> list[float | None]:
         return [ln.time for ln in self.lines]
 
+    def words_list(self) -> list:
+        return [ln.words for ln in self.lines]
+
     def stamp(self, index: int, position: float) -> int:
         """Marca a linha `index` com `position` (segundos). Devolve o próximo índice."""
         if 0 <= index < len(self.lines):
-            self.lines[index].time = max(0.0, float(position))
+            self.lines[index].set_time(max(0.0, float(position)))
             return min(index + 1, len(self.lines) - 1) if self.lines else 0
         return index
 
@@ -189,7 +216,8 @@ class TPModel:
 
     def nudge(self, index: int, delta: float) -> None:
         if 0 <= index < len(self.lines) and self.lines[index].time is not None:
-            self.lines[index].time = max(0.0, self.lines[index].time + delta)
+            self.lines[index].set_time(
+                max(0.0, self.lines[index].time + delta))
 
     def insert_after(self, index: int, text: str = "Nova linha") -> int:
         pos = index + 1 if 0 <= index < len(self.lines) else len(self.lines)
@@ -202,6 +230,92 @@ class TPModel:
     def delete(self, index: int) -> None:
         if 0 <= index < len(self.lines):
             del self.lines[index]
+
+
+# ---------------------------------------------------------------------------
+# Transcrição automática: agrupar palavras em frases de videokê
+# ---------------------------------------------------------------------------
+
+LANGUAGE_NAMES = {
+    "pt": "português", "en": "inglês", "es": "espanhol",
+    "fr": "francês", "de": "alemão", "it": "italiano",
+}
+
+# Opções da interface: (rótulo, valor passado ao faster-whisper)
+WHISPER_MODELS = [
+    ("Rápido (base)", "base"),
+    ("Equilibrado (small)", "small"),
+    ("Melhor p/ canto (medium)", "medium"),
+]
+WHISPER_LANGUAGES = [
+    ("Automático", None),
+    ("Português", "pt"),
+    ("Inglês", "en"),
+    ("Espanhol", "es"),
+    ("Francês", "fr"),
+    ("Alemão", "de"),
+    ("Italiano", "it"),
+]
+
+
+def group_words_into_lines(segments, max_chars: int = 48,
+                           max_seconds: float = 6.0,
+                           pause_seconds: float = 0.8):
+    """
+    Agrupa as palavras transcritas em frases de videokê.
+
+    `segments`: lista de dicts {"start", "end", "text",
+    "words": [(início, fim, palavra), ...]} (formato do faster-whisper
+    já convertido). Quebra a frase nas fronteiras de segmento, em
+    pausas maiores que `pause_seconds`, ao passar de `max_chars`
+    caracteres ou de `max_seconds` de duração.
+
+    Devolve lista de dicts {"text", "time", "words"} com tempos
+    crescentes e os tempos de cada palavra preservados.
+    """
+    lines = []
+    current: list[tuple[float, float, str]] = []
+
+    def flush():
+        if current:
+            text = " ".join(w for (_s, _e, w) in current).strip()
+            if text:
+                lines.append({"text": text,
+                              "time": float(current[0][0]),
+                              "words": list(current)})
+            current.clear()
+
+    for segment in segments or []:
+        words = []
+        for item in segment.get("words") or []:
+            start, end, word = item
+            word = str(word).strip()
+            if word:
+                words.append((float(start), float(end), word))
+        if not words:
+            # Segmento sem tempos de palavra: vira frase pelo texto/tempo
+            text = str(segment.get("text") or "").strip()
+            if text:
+                flush()
+                lines.append({"text": text,
+                              "time": float(segment.get("start") or 0.0),
+                              "words": None})
+            continue
+        for start, end, word in words:
+            if current:
+                prev_end = current[-1][1]
+                line_text_len = sum(len(w) for (_s, _e, w) in current) \
+                    + len(current)  # espaços entre as palavras
+                too_long = line_text_len + len(word) > max_chars
+                too_slow = end - current[0][0] > max_seconds
+                paused = start - prev_end > pause_seconds
+                if paused or too_long or too_slow:
+                    flush()
+            current.append((start, end, word))
+        flush()  # fronteira de segmento fecha a frase
+    flush()
+    lines.sort(key=lambda ln: ln["time"])
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -487,9 +601,73 @@ def scroll_offset_at(texts, times, position: float, width: int, font_px: int):
     return centers[known[-1][1]], known[-1][1]
 
 
+def _paint_karaoke_line(painter, margin: int, slot_top: float,
+                        slot_height: float, text_w: int, words,
+                        position: float, font_px: int,
+                        color_hex: str) -> None:
+    """
+    Desenha a linha atual palavra por palavra (videokê): palavras já
+    cantadas na cor de destaque, a palavra do momento em branco/negrito
+    (mais brilhante) e as próximas na cor de destaque esmaecida.
+    Quebra em fileiras visuais medindo cada palavra.
+    """
+    from PySide6.QtGui import QColor, QFont, QFontMetrics
+
+    font = QFont()
+    font.setPixelSize(max(10, int(font_px)))
+    font.setBold(True)
+    fm = QFontMetrics(font)
+    space_w = fm.horizontalAdvance(" ")
+
+    # Monta as fileiras visuais (quebra gananciosa por largura)
+    rows: list[list[tuple[float, float, str, int]]] = []
+    row: list[tuple[float, float, str, int]] = []
+    row_w = 0
+    for (start, end, word) in words:
+        word_w = fm.horizontalAdvance(word)
+        extra = word_w if not row else space_w + word_w
+        if row and row_w + extra > text_w:
+            rows.append(row)
+            row, row_w = [], 0
+            extra = word_w
+        row.append((start, end, word, word_w))
+        row_w += extra
+    if row:
+        rows.append(row)
+    if not rows:
+        return
+
+    line_h = fm.lineSpacing()
+    block_h = line_h * len(rows)
+    y = slot_top + max(0.0, (slot_height - block_h) / 2.0) + fm.ascent()
+
+    sung_color = QColor(color_hex)
+    # Palavra do momento: branco bem brilhante (laranja se a cor já é branca)
+    current_color = QColor("#ff9a3c" if color_hex.lower() == "#ffffff"
+                           else "#ffffff")
+    upcoming_color = QColor(color_hex)
+    upcoming_color.setAlpha(105)
+
+    painter.setFont(font)
+    for row in rows:
+        total_w = sum(w for (_s, _e, _word, w) in row) \
+            + space_w * (len(row) - 1)
+        x = margin + max(0.0, (text_w - total_w) / 2.0)
+        for (start, end, word, word_w) in row:
+            if end <= position:
+                painter.setPen(sung_color)
+            elif start <= position < end:
+                painter.setPen(current_color)
+            else:
+                painter.setPen(upcoming_color)
+            painter.drawText(int(round(x)), int(round(y)), word)
+            x += word_w + space_w
+        y += line_h
+
+
 def paint_tp(painter, width: int, height: int, texts, times, position: float,
              font_px: int, color_hex: str, duration: float = 0.0,
-             title: str = "") -> None:
+             title: str = "", words_list=None, karaoke: bool = True) -> None:
     """Desenha o teleprompter num QPainter (widget ou QImage da exportação)."""
     from PySide6.QtCore import QRect, Qt
     from PySide6.QtGui import QColor, QFont
@@ -532,6 +710,14 @@ def paint_tp(painter, width: int, height: int, texts, times, position: float,
             scale, alpha, bold = 0.52, 90, False
             color = QColor("#6b7386")
         color.setAlpha(alpha)
+        words = None
+        if karaoke and i == current and words_list is not None \
+                and i < len(words_list):
+            words = words_list[i]
+        if words:
+            _paint_karaoke_line(painter, margin, slot_top, heights[i],
+                                text_w, words, position, font_px, color_hex)
+            continue
         font = QFont()
         font.setPixelSize(max(10, int(font_px * scale)))
         font.setBold(bold)
@@ -567,10 +753,11 @@ from PySide6.QtGui import (
 )
 from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat, QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressDialog,
-    QPushButton, QScrollArea, QSizePolicy, QSlider, QSplitter, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView, QAbstractItemView,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSlider,
+    QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHeaderView, QAbstractItemView,
 )
 
 
@@ -583,15 +770,20 @@ class TPView(QWidget):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.texts: list[str] = []
         self.times: list = []
+        self.words_list: list = []
+        self.karaoke = True
         self.position = 0.0
         self.duration = 0.0
         self.font_px = 44
         self.color_hex = COLORS["Verde"]
         self.title = ""
 
-    def set_state(self, texts, times, position, duration, font_px, color_hex, title=""):
+    def set_state(self, texts, times, position, duration, font_px, color_hex,
+                  title="", words_list=None, karaoke=True):
         self.texts = texts
         self.times = times
+        self.words_list = words_list or []
+        self.karaoke = karaoke
         self.position = position
         self.duration = duration
         self.font_px = font_px
@@ -605,7 +797,8 @@ class TPView(QWidget):
         painter.setRenderHint(QPainter.TextAntialiasing)
         paint_tp(painter, self.width(), self.height(), self.texts, self.times,
                  self.position, self.font_px, self.color_hex,
-                 self.duration, self.title)
+                 self.duration, self.title,
+                 words_list=self.words_list, karaoke=self.karaoke)
         painter.end()
 
 
@@ -689,6 +882,143 @@ class BeatAnalysisThread(QThread):
 
 
 # ---------------------------------------------------------------------------
+# Transcrição automática da letra (faster-whisper, em thread separada)
+# ---------------------------------------------------------------------------
+
+def whisper_models_dir() -> Path:
+    folder = app_data_dir() / "models"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return folder
+
+
+def whisper_model_downloaded(model_size: str) -> bool:
+    """True se o modelo já foi baixado para a pasta de dados do programa."""
+    folder = whisper_models_dir() / f"models--Systran--faster-whisper-{model_size}"
+    try:
+        return folder.is_dir() and any(folder.rglob("model.bin"))
+    except Exception:
+        return False
+
+
+class TranscribeThread(QThread):
+    progress = Signal(int, str)          # percentual, mensagem de status
+    finished_ok = Signal(object, str)    # linhas agrupadas, idioma detectado
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, audio_path, model_size, language, parent=None):
+        super().__init__(parent)
+        self.audio_path = audio_path
+        self.model_size = model_size
+        self.language = language        # None = automático
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def _decode_audio_16k(self):
+        """
+        Decodifica o áudio para PCM mono 16 kHz (float32) com o ffmpeg.
+        Passar as amostras ao faster-whisper evita depender do PyAV,
+        cuja API mudou e quebrou a decodificação interna dele.
+        Devolve None se não der (aí o faster-whisper tenta pelo caminho).
+        """
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            return None
+        try:
+            import numpy as np
+
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", "-i", self.audio_path,
+                 "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=600)
+            if proc.returncode != 0 or not proc.stdout:
+                return None
+            samples = np.frombuffer(proc.stdout, dtype=np.float32)
+            return samples if samples.size else None
+        except Exception as exc:
+            log_error("transcribe_decode", exc)
+            return None
+
+    def run(self):
+        try:
+            from faster_whisper import WhisperModel
+        except Exception as exc:
+            log_error("transcribe_import", exc)
+            self.failed.emit(
+                "O componente de transcrição (faster-whisper) não está "
+                "instalado neste computador.\n\n"
+                "Instale com:  pip install faster-whisper\n"
+                "e tente de novo. O restante do programa continua "
+                "funcionando normalmente.")
+            return
+        try:
+            if whisper_model_downloaded(self.model_size):
+                self.progress.emit(
+                    0, "Carregando o modelo de IA…")
+            else:
+                self.progress.emit(
+                    0, "Baixando modelo de IA (só na primeira vez)…")
+            model = WhisperModel(
+                self.model_size, device="cpu", compute_type="int8",
+                download_root=str(whisper_models_dir()))
+            if self._cancel:
+                self.cancelled.emit()
+                return
+            self.progress.emit(0, "Transcrevendo a letra…")
+            audio_input = self._decode_audio_16k()
+            if audio_input is None:
+                audio_input = self.audio_path
+            segments_iter, info = model.transcribe(
+                audio_input,
+                language=self.language,
+                word_timestamps=True,
+                vad_filter=False,   # canto: não cortar trechos "silenciosos"
+                beam_size=5,
+            )
+            duration = float(getattr(info, "duration", 0.0) or 0.0)
+            segments = []
+            for segment in segments_iter:
+                if self._cancel:
+                    self.cancelled.emit()
+                    return
+                words = [(float(w.start), float(w.end), w.word)
+                         for w in (segment.words or [])]
+                segments.append({
+                    "start": float(segment.start),
+                    "end": float(segment.end),
+                    "text": segment.text or "",
+                    "words": words,
+                })
+                if duration > 0:
+                    percent = int(min(99, 100 * float(segment.end) / duration))
+                    self.progress.emit(percent, "Transcrevendo a letra…")
+            if self._cancel:
+                self.cancelled.emit()
+                return
+            lines = group_words_into_lines(segments)
+            language = str(getattr(info, "language", "") or "")
+            self.progress.emit(100, "Transcrição pronta.")
+            self.finished_ok.emit(lines, language)
+        except Exception as exc:
+            log_error("transcribe_run", exc)
+            if self._cancel:
+                self.cancelled.emit()
+                return
+            self.failed.emit(
+                "Não consegui transcrever este áudio.\n\n"
+                f"Detalhe: {exc}\n\n"
+                "Na primeira utilização o programa baixa o modelo de IA — "
+                "confira a conexão com a internet e tente de novo. "
+                "O restante do programa continua funcionando normalmente.")
+
+
+# ---------------------------------------------------------------------------
 # Exportação MP4 (QImage + QPainter -> ffmpeg, com o áudio original)
 # ---------------------------------------------------------------------------
 
@@ -711,12 +1041,15 @@ class ExportThread(QThread):
     cancelled = Signal()
 
     def __init__(self, out_path, audio_path, texts, times, duration,
-                 width, height, font_px, color_hex, title="", fps=30, parent=None):
+                 width, height, font_px, color_hex, title="", fps=30,
+                 words_list=None, karaoke=True, parent=None):
         super().__init__(parent)
         self.out_path = out_path
         self.audio_path = audio_path
         self.texts = texts
         self.times = times
+        self.words_list = words_list or []
+        self.karaoke = karaoke
         self.duration = max(0.1, float(duration))
         self.width = int(width)
         self.height = int(height)
@@ -787,7 +1120,8 @@ class ExportThread(QThread):
                 painter.setRenderHint(QPainter.TextAntialiasing)
                 paint_tp(painter, self.width, self.height, self.texts,
                          self.times, t, self.font_px, self.color_hex,
-                         self.duration, self.title)
+                         self.duration, self.title,
+                         words_list=self.words_list, karaoke=self.karaoke)
                 painter.end()
                 # Garante linhas sem padding para o rawvideo
                 if image.bytesPerLine() != self.width * 3:
@@ -884,6 +1218,7 @@ QSlider::groove:horizontal { height:6px; background:#26304a; border-radius:3px; 
 QSlider::handle:horizontal { width:16px; margin:-5px 0; border-radius:8px;
     background:#ff7a1a; }
 QScrollArea { border:none; }
+QCheckBox { spacing:6px; }
 QStatusBar { background:#171d2c; color:#cfd6e4; }
 """
 
@@ -911,6 +1246,8 @@ class MainWindow(QMainWindow):
         self._decode_chunks: list = []
         self._analysis_thread = None
         self._export_thread = None
+        self._transcribe_thread = None
+        self._transcribe_pipeline = False   # transcrever e já gerar o MP4
         self._updating_table = False
         self._seeking = False
 
@@ -1045,6 +1382,51 @@ class MainWindow(QMainWindow):
         sbox.addLayout(vol_row)
         box.addWidget(frame)
 
+        # --- Transcrição automática (IA) ---
+        frame, sbox = self._section("TRANSCRIÇÃO AUTOMÁTICA (IA)")
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("Modelo"))
+        self.combo_model = QComboBox()
+        self.combo_model.setMinimumWidth(90)
+        self.combo_model.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for label, value in WHISPER_MODELS:
+            self.combo_model.addItem(label, value)
+        self.combo_model.setCurrentIndex(1)  # Equilibrado (small)
+        model_row.addWidget(self.combo_model, 1)
+        sbox.addLayout(model_row)
+        lang_row = QHBoxLayout()
+        lang_row.addWidget(QLabel("Idioma"))
+        self.combo_language = QComboBox()
+        self.combo_language.setMinimumWidth(90)
+        self.combo_language.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for label, value in WHISPER_LANGUAGES:
+            self.combo_language.addItem(label, value)
+        lang_row.addWidget(self.combo_language, 1)
+        sbox.addLayout(lang_row)
+        self.btn_transcribe = QPushButton("🎤 Transcrever letra (IA)")
+        self.btn_transcribe.setObjectName("primary")
+        self.btn_transcribe.setToolTip(
+            "Ouve o áudio carregado e escreve a letra já sincronizada, "
+            "frase por frase, estilo videokê")
+        self.btn_transcribe.clicked.connect(
+            lambda: self.start_transcription(pipeline=False))
+        sbox.addWidget(self.btn_transcribe)
+        self.btn_transcribe_mp4 = QPushButton("🎬 Transcrever e gerar MP4")
+        self.btn_transcribe_mp4.setToolTip(
+            "Transcreve a letra e já exporta o vídeo MP4, sem parar "
+            "para revisar")
+        self.btn_transcribe_mp4.clicked.connect(
+            lambda: self.start_transcription(pipeline=True))
+        sbox.addWidget(self.btn_transcribe_mp4)
+        hint = QLabel("Na primeira vez o modelo de IA é baixado (precisa de "
+                      "internet). Depois funciona offline. Confira e "
+                      "corrija a letra na tabela — canto com banda pode "
+                      "gerar alguns erros.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        sbox.addWidget(hint)
+        box.addWidget(frame)
+
         # --- Letra ---
         frame, sbox = self._section("LETRA")
         row = QHBoxLayout()
@@ -1129,6 +1511,13 @@ class MainWindow(QMainWindow):
         self.combo_color.setCurrentText("Verde")
         color_row.addWidget(self.combo_color, 1)
         sbox.addLayout(color_row)
+        self.chk_karaoke = QCheckBox("Destacar palavras (videokê)")
+        self.chk_karaoke.setChecked(True)
+        self.chk_karaoke.setToolTip(
+            "Na linha atual, destaca as palavras conforme são cantadas "
+            "(vale para a prévia, o telão e o MP4)")
+        self.chk_karaoke.toggled.connect(lambda _v: self._refresh_views())
+        sbox.addWidget(self.chk_karaoke)
         box.addWidget(frame)
 
         # --- Telão / exportação / projeto ---
@@ -1267,6 +1656,14 @@ class MainWindow(QMainWindow):
         if s.get("resolution") in ("Proporcional", "1 batida", "2 batidas",
                                    "Compasso (4 batidas)"):
             self.combo_resolution.setCurrentText(s["resolution"])
+        for i in range(self.combo_model.count()):
+            if self.combo_model.itemData(i) == s.get("whisper_model"):
+                self.combo_model.setCurrentIndex(i)
+        for i in range(self.combo_language.count()):
+            if self.combo_language.itemData(i) == s.get("whisper_language"):
+                self.combo_language.setCurrentIndex(i)
+        if isinstance(s.get("karaoke"), bool):
+            self.chk_karaoke.setChecked(s["karaoke"])
 
     def _persist_settings(self):
         self.settings.update({
@@ -1275,6 +1672,9 @@ class MainWindow(QMainWindow):
             "volume": self.slider_volume.value(),
             "export_res": self.combo_export_res.currentText(),
             "resolution": self.combo_resolution.currentText(),
+            "whisper_model": self.combo_model.currentData(),
+            "whisper_language": self.combo_language.currentData(),
+            "karaoke": self.chk_karaoke.isChecked(),
             "maximized": self.isMaximized(),
         })
         save_settings(self.settings)
@@ -1552,10 +1952,12 @@ class MainWindow(QMainWindow):
         if not (0 <= row < len(self.model.lines)):
             return
         if col == 2:
+            # Texto editado: os tempos palavra a palavra não valem mais
             self.model.lines[row].text = item.text()
+            self.model.lines[row].words = None
         elif col == 1:
             value = parse_time(item.text())
-            self.model.lines[row].time = value
+            self.model.lines[row].set_time(value)
             self._updating_table = True
             item.setText(fmt_time(value, millis=True) if value is not None else "")
             self._updating_table = False
@@ -1657,12 +2059,124 @@ class MainWindow(QMainWindow):
             self.model.texts(), self.beats, start, mode,
             duration=self.duration if self.duration > 0 else None)
         for line, t in zip(self.model.lines, times):
-            line.time = float(t)
+            line.set_time(float(t))
         self._refresh_table_times()
         self.statusBar().showMessage(
             f"Letra sincronizada por batidas (≈ {self.bpm:.0f} BPM, "
             f"início em {fmt_time(start)}). Ajuste fino na tabela, se precisar.")
         self._refresh_views()
+
+    # ------------------------------------------------------- transcrição (IA)
+    def start_transcription(self, pipeline: bool = False):
+        if self._transcribe_thread is not None \
+                and self._transcribe_thread.isRunning():
+            self.statusBar().showMessage("A transcrição já está rodando…")
+            return
+        if not self.audio_path:
+            QMessageBox.information(
+                self, "Transcrever letra (IA)",
+                "Abra primeiro o áudio da música — é dele que a letra "
+                "será transcrita.")
+            return
+        if self.model.lines:
+            answer = QMessageBox.question(
+                self, "Transcrever letra (IA)",
+                "Já existe uma letra na tabela. A transcrição vai "
+                "substituir as linhas atuais pelas frases reconhecidas "
+                "no áudio.\n\nContinuar?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        self._transcribe_pipeline = pipeline
+        self._persist_settings()
+        thread = TranscribeThread(
+            self.audio_path,
+            self.combo_model.currentData(),
+            self.combo_language.currentData(),
+            parent=self)
+        self._transcribe_thread = thread
+
+        dialog = QProgressDialog("Preparando a transcrição…", "Cancelar",
+                                 0, 100, self)
+        dialog.setWindowTitle("Transcrever letra (IA)")
+        dialog.setWindowModality(Qt.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+
+        def on_progress(percent, message):
+            dialog.setLabelText(message)
+            dialog.setValue(percent)
+            self.statusBar().showMessage(message)
+
+        def finish():
+            dialog.close()
+            self.btn_transcribe.setEnabled(True)
+            self.btn_transcribe_mp4.setEnabled(True)
+
+        thread.progress.connect(on_progress)
+        dialog.canceled.connect(thread.cancel)
+        thread.finished_ok.connect(
+            lambda lines, language: (finish(),
+                                     self._on_transcription_done(lines, language)))
+        thread.failed.connect(
+            lambda msg: (finish(),
+                         QMessageBox.warning(
+                             self, "Transcrever letra (IA)", msg)))
+        thread.cancelled.connect(
+            lambda: (finish(),
+                     self.statusBar().showMessage("Transcrição cancelada.")))
+        self.btn_transcribe.setEnabled(False)
+        self.btn_transcribe_mp4.setEnabled(False)
+        thread.start()
+        dialog.show()
+
+    def _on_transcription_done(self, lines_data, language: str):
+        pipeline = self._transcribe_pipeline
+        self._transcribe_pipeline = False
+        if not lines_data:
+            QMessageBox.warning(
+                self, "Transcrever letra (IA)",
+                "Não consegui reconhecer letra neste áudio.\n\n"
+                "Pode ser um trecho instrumental, o canto muito baixo "
+                "na mixagem ou o idioma escolhido não ser o da música. "
+                "Tente o modelo “Melhor p/ canto (medium)” ou confira "
+                "o idioma. A letra atual foi mantida.")
+            self.statusBar().showMessage(
+                "Transcrição sem resultado — letra atual mantida.")
+            return
+        self.model.lines = [
+            LyricLine(d["text"], d["time"], d.get("words"))
+            for d in lines_data
+        ]
+        self.txt_lyrics.setPlainText("\n".join(self.model.texts()))
+        self.timing_index = 0
+        self.current_row = -1
+        self._rebuild_table()
+        language_name = LANGUAGE_NAMES.get(language, language or "—")
+        self.statusBar().showMessage(
+            f"Letra transcrita: {len(self.model.lines)} frases "
+            f"(idioma: {language_name}). Pause e corrija na tabela o "
+            "que precisar — clique numa linha para ouvir o trecho.")
+        self._refresh_views()
+        if pipeline:
+            self._export_after_transcription()
+
+    def _export_after_transcription(self):
+        """Pipeline: gera o MP4 direto, ao lado do áudio, sem revisar."""
+        if find_ffmpeg() is None:
+            QMessageBox.warning(
+                self, "Transcrever e gerar MP4",
+                "A letra foi transcrita, mas não encontrei o ffmpeg "
+                "para gerar o MP4.\n\n"
+                "Instale com:  pip install imageio-ffmpeg\n"
+                "e use o botão Exportar MP4…")
+            return
+        audio = Path(self.audio_path)
+        out_path = str(audio.parent / (audio.stem + "_TP.mp4"))
+        self.statusBar().showMessage(
+            f"Letra transcrita — gerando o MP4 em {out_path}…")
+        self._start_export(out_path)
 
     # ------------------------------------------------------------------- telão
     def open_telao(self):
@@ -1723,6 +2237,10 @@ class MainWindow(QMainWindow):
         if not path.lower().endswith(".mp4"):
             path += ".mp4"
         self._remember_folder(path)
+        self._start_export(path)
+
+    def _start_export(self, path: str):
+        """Inicia a exportação MP4 para `path` com as opções atuais."""
         width, height = (1920, 1080) \
             if self.combo_export_res.currentText() == "1920×1080" else (1280, 720)
         duration = self.duration
@@ -1737,7 +2255,9 @@ class MainWindow(QMainWindow):
         thread = ExportThread(
             path, self.audio_path, self.model.texts(), self.model.times(),
             duration, width, height, font_px,
-            COLORS[self.combo_color.currentText()], title, fps=30, parent=self)
+            COLORS[self.combo_color.currentText()], title, fps=30,
+            words_list=self.model.words_list(),
+            karaoke=self.chk_karaoke.isChecked(), parent=self)
         self._export_thread = thread
 
         dialog = QProgressDialog("Gerando o MP4…", "Cancelar", 0, 100, self)
@@ -1829,16 +2349,20 @@ class MainWindow(QMainWindow):
     def _refresh_views(self):
         texts = self.model.texts()
         times = self.model.times()
+        words_list = self.model.words_list()
+        karaoke = self.chk_karaoke.isChecked()
         font_px = self.slider_font.value()
         color = COLORS[self.combo_color.currentText()]
         title = Path(self.audio_path).stem if self.audio_path else ""
         self.preview.set_state(texts, times, self.position, self.duration,
-                               font_px, color, title)
+                               font_px, color, title,
+                               words_list=words_list, karaoke=karaoke)
         if self.telao is not None and self.telao.isVisible():
             # No telão a fonte escala com a altura da tela
             telao_font = int(font_px * max(1.0, self.telao.height() / 720.0))
             self.telao.view.set_state(texts, times, self.position,
-                                      self.duration, telao_font, color, title)
+                                      self.duration, telao_font, color, title,
+                                      words_list=words_list, karaoke=karaoke)
         self.beats_strip.set_data(self.beats, times, self.duration, self.position)
         self.lbl_time.setText(
             f"{fmt_time(self.position)} / {fmt_time(self.duration)}")
@@ -1920,6 +2444,9 @@ class MainWindow(QMainWindow):
 
 
 def main() -> int:
+    if "--versao" in sys.argv[1:]:
+        print(f"A Media Presenter TP {APP_VERSION}")
+        return 0
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
