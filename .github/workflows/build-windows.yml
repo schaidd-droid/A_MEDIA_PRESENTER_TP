@@ -1,0 +1,35 @@
+# Gera o executável Windows (.exe) na nuvem, sem precisar compilar na mão.
+# Como usar:
+#   1. Crie um repositório no GitHub e suba estes arquivos:
+#      A_Media_Presenter_TP.py, a_media_presenter_tp_logo.png, logo.ico,
+#      requirements.txt e esta pasta .github
+#   2. No GitHub, vá em Actions > "Build Windows app" > Run workflow
+#   3. Baixe o artefato "A_Media_Presenter_TP_windows" (o .exe dentro)
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: pip install pyinstaller PySide6 numpy imageio-ffmpeg
+
+      - name: Compilar com PyInstaller
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name "A_Media_Presenter_TP" --icon logo.ico --add-data "a_media_presenter_tp_logo.png;." A_Media_Presenter_TP.py
+
+      - name: Publicar o .exe como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: A_Media_Presenter_TP_windows
+          path: dist/A_Media_Presenter_TP.exe

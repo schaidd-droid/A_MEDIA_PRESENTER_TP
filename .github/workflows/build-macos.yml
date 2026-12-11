@@ -1,0 +1,48 @@
+# Gera o aplicativo macOS (.app) na nuvem, sem precisar de um Mac.
+# Como usar:
+#   1. Crie um repositório no GitHub e suba estes arquivos:
+#      A_Media_Presenter_TP.py, a_media_presenter_tp_logo.png, logo.icns,
+#      requirements.txt e esta pasta .github
+#   2. No GitHub, vá em Actions > "Build macOS app" > Run workflow
+#   3. Baixe o artefato "A_Media_Presenter_TP_mac" (um .zip com o .app dentro)
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependências
+        run: pip install pyinstaller PySide6 numpy imageio-ffmpeg
+
+      - name: Compilar com PyInstaller
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name "A_Media_Presenter_TP" --osx-bundle-identifier "com.amedia.presenter.tp" --icon logo.icns --add-data "a_media_presenter_tp_logo.png:." A_Media_Presenter_TP.py
+
+      # Reassina o .app (assinatura ad-hoc) e confere: sem isso o selo
+      # da assinatura pode quebrar e o macOS dizer que o aplicativo
+      # "está danificado".
+      - name: Reassinar e conferir o .app
+        run: |
+          codesign --force --deep --sign - "dist/A_Media_Presenter_TP.app"
+          echo "--- Info.plist (conferência) ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "dist/A_Media_Presenter_TP.app/Contents/Info.plist"
+          codesign --verify --deep --strict "dist/A_Media_Presenter_TP.app" && echo "assinatura OK"
+
+      - name: Compactar o .app
+        run: ditto -c -k --sequesterRsrc --keepParent dist/A_Media_Presenter_TP.app A_Media_Presenter_TP_mac.zip
+
+      - name: Publicar o zip como artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: A_Media_Presenter_TP_mac
+          path: A_Media_Presenter_TP_mac.zip
